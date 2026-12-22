@@ -1,25 +1,18 @@
-// Emberwick Kart GP hand-in (Node 22, standard library only).
-// Copies game/ and screenshots/ beside this file into /output (or
-// MAKEFUN_OUTPUT_DIR outside the grader) and writes dossier.json with the
-// vendored make.fun library, byte for byte as the gate rebuilds it.
+// main.ts — hand-in program for Emberwick Kart GP.
+// Copies game/ and screenshots/ from this repository to the output
+// directory (/output in the grader, MAKEFUN_OUTPUT_DIR elsewhere) and
+// writes dossier.json with buildDossier from the kit's vendor library.
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-game.ts';
-import type { DossierCaps } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const repoDir = dirname(fileURLToPath(import.meta.url));
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
-}
-
-const caps: DossierCaps = {
+// Competition caps for best-kart-racer-game-20261222-1600.
+const CAPS = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
@@ -27,12 +20,27 @@ const caps: DossierCaps = {
   game_path_max_bytes: 1000,
 };
 
-try {
-  const dossier = buildDossier(out, caps);
-  writeFileSync(join(out, 'dossier.json'), dossier);
-  // One line of proof for local runs; the grader ignores stdout.
-  console.log(`Emberwick Kart GP handed in: dossier.json (${dossier.length} bytes) in ${out}`);
-} catch (err) {
-  console.error(`main.ts: no dossier.json written: ${err instanceof Error ? err.message : err}`);
-  process.exitCode = 1;
+function copyTree(name: string): void {
+  const from = join(repoDir, name);
+  const to = join(outputDir, name);
+  if (!existsSync(from)) throw new Error(`missing ${name}/ in repository`);
+  rmSync(to, { recursive: true, force: true });
+  cpSync(from, to, { recursive: true });
 }
+
+function main(): void {
+  mkdirSync(outputDir, { recursive: true });
+  copyTree('game');
+  copyTree('screenshots');
+  const dossier = buildDossier(outputDir, CAPS);
+  if (dossier.length > 1.5 * 1024 * 1024) {
+    throw new Error(`dossier.json would be ${dossier.length} bytes, over the 1.5 MiB cap`);
+  }
+  writeFileSync(join(outputDir, 'dossier.json'), dossier);
+  console.log(
+    `Emberwick Kart GP handed in: game/ + screenshots/ copied to ${outputDir}, ` +
+    `dossier.json written (${dossier.length} bytes).`,
+  );
+}
+
+main();

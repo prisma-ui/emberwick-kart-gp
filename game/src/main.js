@@ -1,286 +1,430 @@
-// Emberwick Kart GP — main loop, input and cup flow.
-// Race the Lantern Lagoon, Frostpine Hollow and Ember Canyon for cup points.
+// main.js — Emberwick Kart GP shell: input, cup flow, the frame loop and
+// the deterministic screenshot scenes (?shot=race|grid|item|finish).
+// Simulation lives in sim.js, world drawing in render.js, overlays in
+// hud.js, sound in audio.js, circuits in tracks.js.
 
-import { TRACKS } from './tracks.js';
-import { createRace, stepRace, autopilotControl, RACERS } from './sim.js';
-import { drawSky, makeCamera, drawTrack, drawKarts, burst, stepParticles } from './render.js';
-import { drawHud, drawCountdown, drawBanner, drawTitle, drawResults } from './hud.js';
-import { initAudio, sfx, updateAudio, setMuted, isMuted } from './audio.js';
+import { createRace, stepRace, playerKart, finishRace, CUP_POINTS } from './sim.js';
+import { makeCamera, updateCamera, drawScene, drawParticles, stepParticles, VIEW_W, VIEW_H } from './render.js';
+import { drawHud, drawTitle, drawResults, drawCountdown, drawPaused, drawBanner } from './hud.js';
+import { makeAudio } from './audio.js';
+import { clamp } from './tracks.js';
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-const W = canvas.width, H = canvas.height;
+const statusEl = document.getElementById('status');
+const audio = makeAudio();
 const params = new URLSearchParams(location.search);
 const shot = params.get('shot');
-const seed = Number(params.get('seed') || 1);
+const seed = Number(params.get('seed') || 7) || 7;
 
-const POINTS = [15, 12, 10, 8, 6, 4, 2, 1];
-const state = {
-  screen: 'title', // title | race | results
-  cup: null,
-  race: null,
-  banner: null,
-  bannerUntil: 0,
-  paused: false,
-  time: 0,
-  lastCount: 4,
-  demoRace: null,
+// Cup state across the three circuits.
+const cup = {
+  raceIndex: 0,
+  totalRaces: 3,
+  points: new Array(8).fill(0),
 };
 
-function newCup() {
-  const points = {};
-  for (const r of RACERS) points[r.name] = 0;
-  return { raceIndex: 0, points, champion: null };
-}
+let mode = 'title'; // title | race | results
+let paused = false;
+let state = null;
+let cam = makeCamera();
+let particles = [];
+let time = 0;
+let resultsAt = 0;
+let itemBanner = null; // { text, t } shown when the player grabs an item
 
-function startRace(index) {
-  state.race = createRace(TRACKS[index], seed + index * 101);
-  state.screen = 'race';
-  state.paused = false;
-  state.lastCount = 4;
-  state.banner = null;
-}
-
-function finishRace() {
-  const race = state.race, cup = state.cup;
-  race.standings.forEach((kart, i) => { cup.points[kart.name] += POINTS[i] || 0; });
-  if (cup.raceIndex >= TRACKS.length - 1) {
-    cup.champion = Object.entries(cup.points).sort((a, b) => b[1] - a[1])[0][0];
-    try {
-      const prev = localStorage.getItem('emberwick-best');
-      const mine = cup.points.You;
-      if (!prev || mine > Number(prev)) localStorage.setItem('emberwick-best', String(mine));
-    } catch (e) { /* private mode: no persistence, still races */ }
-  }
-  state.screen = 'results';
-  sfx('finish');
-  for (let i = 0; i < 5; i++) {
-    burst(W * (0.2 + i * 0.15), H * 0.3, ['#ff5964', '#ffe74c', '#2ee6a8', '#35a7ff', '#ffb347'][i], 42, 260, 1.3, 5);
-  }
-}
-
-function bestLine() {
-  try {
-    const best = localStorage.getItem('emberwick-best');
-    return best ? `★ your best cup: ${best} points ★` : '';
-  } catch (e) { return ''; }
-}
-
-// ---------- input: keyboard and mouse ----------
 const keys = new Set();
-let mouseSteer = 0, mouseDown = false, useItemQueued = false;
+const mouse = { down: false, x: VIEW_W / 2, steer: 0 };
+let useItemQueued = false;
 
-addEventListener('keydown', (e) => {
-  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
-  if (e.repeat) return;
-  keys.add(e.code);
-  initAudio();
-  if (e.code === 'Space') useItemQueued = true;
-  if (e.code === 'KeyM') setMuted(!isMuted());
-  if (e.code === 'KeyP' && state.screen === 'race') state.paused = !state.paused;
-  if (e.code === 'Enter') advance();
-  if (e.code === 'KeyR' && state.screen === 'race') startRace(state.cup.raceIndex);
-});
-addEventListener('keyup', (e) => keys.delete(e.code));
+function announce(msg) { if (statusEl) statusEl.textContent = msg; }
 
-canvas.addEventListener('pointermove', (e) => {
-  const rect = canvas.getBoundingClientRect();
-  const x = (e.clientX - rect.left) / rect.width;
-  mouseSteer = Math.max(-1, Math.min(1, (x - 0.5) * 2.6));
-});
-canvas.addEventListener('pointerdown', () => {
-  initAudio();
-  mouseDown = true;
-  if (state.screen === 'race') useItemQueued = true;
-  else advance();
-});
-addEventListener('pointerup', () => { mouseDown = false; });
+// ------------------------------------------------------------- race setup
+function startRace(trackIndex, autopilot = false) {
+  state = createRace(trackIndex, { seed: seed + trackIndex * 101, autopilot });
+  cam = makeCamera();
+  const player = playerKart(state);
+  cam.s = player.s - 13.5;
+  cam.d = player.d * 0.55;
+  particles = [];
+  itemBanner = null;
+  paused = false;
+  updateCamera(cam, state, player, 1);
+  announce(`${state.track.name}: ${state.track.laps} laps, eight karts. Good luck!`);
+}
 
-function advance() {
-  if (state.screen === 'title') {
-    state.cup = newCup();
-    startRace(0);
-  } else if (state.screen === 'results') {
-    if (state.cup.raceIndex >= TRACKS.length - 1) {
-      state.cup = newCup();
-      startRace(0);
-    } else {
-      state.cup.raceIndex++;
-      startRace(state.cup.raceIndex);
-    }
+function startCup() {
+  cup.raceIndex = 0;
+  cup.points = new Array(8).fill(0);
+  mode = 'race';
+  startRace(0);
+}
+
+function awardCupPoints() {
+  state.standings.forEach((kart, i) => {
+    cup.points[kart.id] += CUP_POINTS[i] || 0;
+  });
+}
+
+function advanceFromResults() {
+  audio.sfx.click();
+  if (cup.raceIndex >= cup.totalRaces - 1) {
+    startCup();
+  } else {
+    cup.raceIndex += 1;
+    mode = 'race';
+    startRace(cup.raceIndex);
   }
 }
 
-function playerControl() {
+// ------------------------------------------------------------------- input
+function readPlayerInput() {
   let steer = 0;
   if (keys.has('ArrowLeft') || keys.has('KeyA')) steer -= 1;
   if (keys.has('ArrowRight') || keys.has('KeyD')) steer += 1;
-  if (steer === 0 && mouseDown) steer = mouseSteer;
-  const control = {
-    steer,
-    throttle: (keys.has('ArrowUp') || keys.has('KeyW')) ? 1 : 0,
-    brake: (keys.has('ArrowDown') || keys.has('KeyS')) ? 1 : 0,
-    drift: keys.has('ShiftLeft') || keys.has('ShiftRight') || keys.has('KeyX'),
-    useItem: useItemQueued,
-  };
+  if (mouse.down && steer === 0) steer = mouse.steer;
+  let throttle = 0;
+  if (keys.has('ArrowUp') || keys.has('KeyW')) throttle = 1;
+  if (keys.has('ArrowDown') || keys.has('KeyS')) throttle = -1;
+  const drift = keys.has('ShiftLeft') || keys.has('ShiftRight');
+  const useItem = useItemQueued;
   useItemQueued = false;
-  return control;
+  return { steer, throttle, drift, useItem };
 }
 
-// ---------- race events become juice ----------
-function handleEvents(race) {
-  const player = race.karts[0];
-  for (const e of race.events) {
-    const mine = e.kartId === 0;
-    if (e.type === 'go') { sfx('go'); showBanner('GO!', 'first to the finish wins', '#2ee6a8', 1.1); }
-    if (!mine && e.type !== 'finish') continue;
-    if (e.type === 'pickup') { sfx('pickup'); burst(W / 2, H * 0.62, '#ffe74c', 18, 190, 0.7, 4); }
-    if (e.type === 'boost' || e.type === 'pad') sfx('boost');
-    if (e.type === 'miniTurbo') { sfx('miniTurbo'); burst(W / 2, H * 0.78, e.tier === 2 ? '#ffb347' : '#37e0ff', 22, 220, 0.6, 4); }
-    if (e.type === 'spin') { sfx('spin'); showBanner('SPUN OUT!', 'ink slicks and seekers do that', '#ff5964', 1.2); }
-    if (e.type === 'shield') sfx('shield');
-    if (e.type === 'shieldPop') { sfx('shieldPop'); showBanner('SHIELD POPPED!', 'it saved you — grab another ?', '#8ce6ff', 1.2); }
-    if (e.type === 'seeker') sfx('seeker');
-    if (e.type === 'glow') { sfx('glow'); showBanner('LANTERN GLOW!', 'untouchable — bowl through them', '#ffe74c', 1.4); }
-    if (e.type === 'bump') sfx('bump');
-    if (e.type === 'wall') sfx('wall');
-    if (e.type === 'lap') {
-      sfx('lap');
-      if (e.lap === race.laps) showBanner('FINAL LAP!', 'everything you have got', '#ff5964', 1.6);
-      else showBanner(`LAP ${e.lap}`, '', '#ffffff', 1.1);
+window.addEventListener('keydown', (e) => {
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+    e.preventDefault();
+  }
+  audio.ensure();
+  if (e.repeat) { keys.add(e.code); return; }
+  keys.add(e.code);
+  if (e.code === 'Space') useItemQueued = true;
+  if (e.code === 'KeyM') announce(audio.toggleMute() ? 'Sound muted' : 'Sound on');
+  if (mode === 'title' && (e.code === 'Enter' || e.code === 'Space')) startCup();
+  else if (mode === 'results' && e.code === 'Enter') advanceFromResults();
+  else if (mode === 'race' && e.code === 'KeyP') paused = !paused;
+  else if (mode === 'race' && e.code === 'KeyR') startRace(cup.raceIndex);
+});
+
+window.addEventListener('keyup', (e) => keys.delete(e.code));
+window.addEventListener('blur', () => keys.clear());
+
+function canvasPos(e) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: (e.clientX - rect.left) / rect.width * VIEW_W,
+    y: (e.clientY - rect.top) / rect.height * VIEW_H,
+  };
+}
+
+canvas.addEventListener('pointerdown', (e) => {
+  audio.ensure();
+  const pos = canvasPos(e);
+  mouse.down = true;
+  mouse.x = pos.x;
+  mouse.steer = clamp((pos.x - VIEW_W / 2) / 320, -1, 1);
+  if (mode === 'title') startCup();
+  else if (mode === 'results') advanceFromResults();
+  else useItemQueued = true;
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (!mouse.down) return;
+  const pos = canvasPos(e);
+  mouse.x = pos.x;
+  mouse.steer = clamp((pos.x - VIEW_W / 2) / 320, -1, 1);
+});
+window.addEventListener('pointerup', () => { mouse.down = false; mouse.steer = 0; });
+
+// ------------------------------------------------------- events -> effects
+const ITEM_BANNERS = {
+  boost: '☄ COMET BOOST!',
+  shield: '🫧 BUBBLE SHIELD!',
+  slick: '🖋 INK SLICK!',
+  seeker: '✨ FIREFLY SEEKER!',
+  glow: '🏮 LANTERN GLOW!',
+};
+
+function burst(x, y, colors, n = 16, speed = 190) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const v = speed * (0.35 + Math.random() * 0.85);
+    particles.push({
+      x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 60,
+      life: 0.55 + Math.random() * 0.5, maxLife: 1,
+      size: 3 + Math.random() * 4.5,
+      color: colors[i % colors.length], gravity: 320,
+    });
+  }
+}
+
+function confetti(n = 90) {
+  const colors = ['#ef476f', '#ffd166', '#06d6a0', '#4cc9f0', '#f15bb5'];
+  for (let i = 0; i < n; i++) {
+    particles.push({
+      x: Math.random() * VIEW_W, y: -20 - Math.random() * 160,
+      vx: (Math.random() - 0.5) * 70, vy: 90 + Math.random() * 130,
+      life: 2.6 + Math.random() * 1.6, maxLife: 4,
+      size: 8 + Math.random() * 7, color: colors[i % colors.length],
+      gravity: 26, rect: true, rot: Math.random() * 6, vr: (Math.random() - 0.5) * 9,
+    });
+  }
+}
+
+// Translate sim events into sound, particles and banners. Player-centred
+// effects spawn near the player kart's screen anchor (bottom centre).
+function drainEvents() {
+  const player = playerKart(state);
+  for (const ev of state.events) {
+    const isPlayer = ev.kartId === player.id;
+    switch (ev.type) {
+      case 'countBeep': audio.sfx.countBeep(ev.n); break;
+      case 'go': audio.sfx.go(); break;
+      case 'pickup':
+        if (isPlayer) {
+          audio.sfx.pickup();
+          itemBanner = { text: ITEM_BANNERS[ev.item], t: 1.7 };
+          burst(VIEW_W / 2, VIEW_H - 190, ['#ffd166', '#fff3d6', '#ff8c42'], 20);
+          announce(`Picked up ${ev.item}`);
+        }
+        break;
+      case 'useItem':
+        if (isPlayer) {
+          if (ev.item === 'boost') audio.sfx.boost();
+          else if (ev.item === 'shield') audio.sfx.shield();
+          else if (ev.item === 'slick') audio.sfx.slick();
+          else if (ev.item === 'seeker') audio.sfx.seeker();
+          else if (ev.item === 'glow') audio.sfx.glow();
+        }
+        break;
+      case 'pad': if (isPlayer) audio.sfx.pad(); break;
+      case 'miniTurbo':
+        if (isPlayer) {
+          audio.sfx.miniTurbo(ev.tier);
+          burst(VIEW_W / 2, VIEW_H - 120,
+            ev.tier === 2 ? ['#ff8c42', '#ffd166'] : ['#4cc9f0', '#c9f2ff'], 18, 150);
+        }
+        break;
+      case 'spin':
+        if (isPlayer) {
+          audio.sfx.spin();
+          cam.shake = 1;
+          itemBanner = { text: 'SPUN OUT!', t: 1.3 };
+        }
+        break;
+      case 'shieldBlock':
+        if (isPlayer) {
+          audio.sfx.shieldBlock();
+          burst(VIEW_W / 2, VIEW_H - 210, ['#a0ebff', '#ffffff'], 16);
+          itemBanner = { text: 'SHIELD BLOCKED IT!', t: 1.4 };
+        }
+        break;
+      case 'bump': if (isPlayer) { audio.sfx.bump(); cam.shake = Math.max(cam.shake, 0.45); } break;
+      case 'lap':
+        if (isPlayer && ev.lap <= state.track.laps) {
+          audio.sfx.lap(ev.lap === state.track.laps);
+          announce(ev.lap === state.track.laps ? 'Final lap!' : `Lap ${ev.lap}`);
+        }
+        break;
+      case 'finish':
+        if (isPlayer) {
+          audio.sfx.finish();
+          confetti(110);
+          announce(`Finished ${player.place} of 8`);
+        }
+        break;
     }
-    if (e.type === 'finish' && mine) {
-      showBanner(player.place === 1 ? '🏁 YOU WIN! 🏁' : `FINISHED ${player.place}`, '', '#ffe74c', 2.2);
-    }
   }
-}
-function showBanner(text, sub, color, secs) {
-  state.banner = { text, sub, color };
-  state.bannerUntil = state.time + secs;
+  state.events.length = 0;
 }
 
-// ---------- drawing ----------
-function drawRace(race, cup, dt, withHud = true) {
-  const player = race.karts[0];
-  drawSky(ctx, W, H, race.track, state.time, player.s);
-  const cam = makeCamera(race, W, H);
-  drawTrack(ctx, W, H, race, cam, state.time);
-  drawKarts(ctx, race, cam, state.time);
-  stepParticles(ctx, dt);
-  if (withHud) drawHud(ctx, W, H, race, cup);
-  if (race.phase === 'countdown') drawCountdown(ctx, W, H, race);
-  if (state.banner && state.time < state.bannerUntil) {
-    drawBanner(ctx, W, H, state.banner.text, state.banner.sub, state.banner.color);
+// Drift sparks and boost streaks while those states are live.
+function ambientParticles(dt) {
+  const player = playerKart(state);
+  if (player.drifting && Math.random() < 0.85) {
+    const tierColor = player.driftCharge >= 1.6 ? '#ff8c42'
+      : player.driftCharge >= 0.7 ? '#4cc9f0' : '#c9f2ff';
+    particles.push({
+      x: VIEW_W / 2 + (Math.random() - 0.5) * 130, y: VIEW_H - 108,
+      vx: (Math.random() - 0.5) * 240 - player.vd * 9,
+      vy: -30 - Math.random() * 90,
+      life: 0.4, maxLife: 0.4, size: 3.4, color: tierColor, gravity: 260,
+    });
   }
-  if (state.paused) drawBanner(ctx, W, H, 'PAUSED', 'P to resume · R to restart race', '#ffffff');
-  if (isMuted()) {
-    ctx.textAlign = 'right'; ctx.fillStyle = 'rgba(255,255,255,0.7)';
-    ctx.font = '700 16px system-ui, sans-serif';
-    ctx.fillText('muted (M)', W - 24, H - 14);
+  if ((player.boostT > 0 || player.glowT > 0) && Math.random() < 0.9) {
+    const side = Math.random() < 0.5 ? -1 : 1;
+    particles.push({
+      x: VIEW_W / 2 + side * (190 + Math.random() * 380),
+      y: Math.random() * VIEW_H * 0.8,
+      vx: side * (60 + Math.random() * 120), vy: 420 + Math.random() * 320,
+      life: 0.32, maxLife: 0.32, size: 2.6, color: 'rgba(210,240,255,0.9)',
+      gravity: 0,
+    });
   }
+  void dt;
 }
 
-// Attract mode behind the title: the autopilot races the lagoon.
-function ensureDemo() {
-  if (!state.demoRace || state.demoRace.phase === 'finished') {
-    state.demoRace = createRace(TRACKS[0], 42);
-    state.demoRace.phase = 'racing';
-    // Fast-forward into the pack so the title sits over real racing.
-    for (let i = 0; i < 60 * 14; i++) {
-      stepRace(state.demoRace, 1 / 60, autopilotControl(state.demoRace, state.demoRace.karts[0], 1 / 60));
-    }
-  }
-  return state.demoRace;
-}
-
-// Deterministic screenshot scenes: ?shot=grid|race|item|finish
+// ------------------------------------------------------- screenshot scenes
+// Deterministic staged scenes for the dossier screenshots. The sim is
+// frozen in shot mode so composition never drifts between captures.
 function setupShot(name) {
-  state.cup = newCup();
   if (name === 'grid') {
+    mode = 'race';
     startRace(0);
-    state.race.count = 2.4;
-  } else if (name === 'race') {
-    startRace(0);
-    runAutopilot(33);
-    const player = state.race.karts[0];
-    if (!player.item) player.item = 'comet';
-    player.boost = Math.max(player.boost, 1.1);
-  } else if (name === 'item') {
-    state.cup.raceIndex = 2;
-    startRace(2);
-    runAutopilot(30);
-    const player = state.race.karts[0];
-    player.item = 'seeker';
-    player.boost = 1.2;
-    showBanner('FIREFLY SEEKER!', 'space to send it hunting', '#ffe74c', 99);
-  } else if (name === 'finish') {
-    state.cup.raceIndex = 2;
-    Object.assign(state.cup.points, { You: 24, Pippa: 27, Bram: 18, Noor: 16, Vex: 12, Momo: 10, Tarn: 7, Sable: 4 });
-    startRace(2);
-    runAutopilot(400);
-    if (state.race.phase === 'finished') finishRace();
-  }
-}
-function runAutopilot(seconds) {
-  const race = state.race;
-  race.phase = 'racing';
-  const steps = Math.floor(seconds * 60);
-  for (let i = 0; i < steps && race.phase === 'racing'; i++) {
-    stepRace(race, 1 / 60, autopilotControl(race, race.karts[0], 1 / 60));
-  }
-  race.events = [];
-}
-
-let last = performance.now();
-function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
-  last = now;
-  state.time += dt;
-
-  if (shot) {
-    // Frozen, deterministic frame for screenshots.
-    if (state.screen === 'results') {
-      drawRace(state.race, state.cup, 0, false);
-      drawResults(ctx, W, H, state.race, state.cup, state.cup.raceIndex >= TRACKS.length - 1);
-    } else {
-      drawRace(state.race, state.cup, 0);
-    }
-    requestAnimationFrame(frame);
+    state.countdownT = 1.8; // two red lamps lit, full grid under the gantry
     return;
   }
-
-  if (state.screen === 'title') {
-    const demo = ensureDemo();
-    stepRace(demo, dt, autopilotControl(demo, demo.karts[0], dt));
-    drawSky(ctx, W, H, demo.track, state.time, demo.karts[0].s);
-    const cam = makeCamera(demo, W, H);
-    drawTrack(ctx, W, H, demo, cam, state.time);
-    drawKarts(ctx, demo, cam, state.time);
-    drawTitle(ctx, W, H, state.time, bestLine());
-    updateAudio(dt, 0, false);
-  } else if (state.screen === 'race') {
-    const race = state.race;
-    if (!state.paused) {
-      const before = Math.ceil(race.count);
-      // Fixed-step physics at 120 Hz keeps drift and items consistent.
-      const steps = Math.max(1, Math.round(dt / (1 / 120)));
-      for (let i = 0; i < steps; i++) {
-        stepRace(race, dt / steps, playerControl());
-        handleEvents(race);
-      }
-      if (race.phase === 'countdown' && Math.ceil(race.count) !== before) sfx('count');
-      if (race.phase === 'finished') finishRace();
-    }
-    drawRace(race, state.cup, state.paused ? 0 : dt);
-    const player = race.karts[0];
-    updateAudio(dt, player.speed / 60, race.phase === 'racing' && !state.paused);
-  } else if (state.screen === 'results') {
-    drawRace(state.race, state.cup, dt, false);
-    drawResults(ctx, W, H, state.race, state.cup, state.cup.raceIndex >= TRACKS.length - 1);
-    updateAudio(dt, 0, false);
+  if (name === 'item') {
+    mode = 'race';
+    cup.raceIndex = 2;
+    startRace(2);
+    state.phase = 'racing';
+    const track = state.track;
+    const player = playerKart(state);
+    const base = track.length + track.boxRows[2] - 70;
+    stagePack(base, [14, 28, 20, 4, -6, -14, -22, -32]);
+    player.item = 'seeker';
+    player.lap = 2;
+    state.raceTime = 47.3;
+    itemBanner = { text: ITEM_BANNERS.seeker, t: 2 };
+    snapCamera();
+    return;
   }
-  requestAnimationFrame(frame);
+  if (name === 'finish') {
+    mode = 'results';
+    cup.raceIndex = 2;
+    cup.points = [26, 24, 19, 15, 12, 9, 6, 4];
+    startRace(2);
+    const track = state.track;
+    state.phase = 'finished';
+    const order = [0, 1, 2, 3, 4, 5, 6, 7];
+    const times = [96.4, 97.8, 99.1, 101.3, 103.0, 105.6, 108.2, 111.5];
+    state.karts.forEach((kart, i) => {
+      kart.finished = true;
+      kart.finishTime = times[order.indexOf(i)];
+      kart.s = track.laps * track.length + 60 - i * 9;
+      kart.d = (i % 3 - 1) * 2.6;
+      kart.speed = 18;
+      kart.lap = track.laps;
+    });
+    state.standings = [...state.karts].sort((a, b) => a.finishTime - b.finishTime);
+    state.standings.forEach((k, i) => { k.place = i + 1; });
+    state.raceTime = 96.4;
+    snapCamera();
+    return;
+  }
+  // Default cover shot: Lantern Lagoon, lap 2, chasing the leader with a
+  // row of item boxes ahead and a Comet Boost in the slot.
+  mode = 'race';
+  startRace(0);
+  state.phase = 'racing';
+  const track = state.track;
+  const player = playerKart(state);
+  const base = track.length + track.boxRows[1] - 58;
+  stagePack(base, [12, 30, 20, 2, -8, -16, -24, -34]);
+  player.item = 'boost';
+  player.lap = 2;
+  player.bestLap = 31.8;
+  state.raceTime = 44.6;
+  snapCamera();
 }
 
-if (shot) setupShot(shot);
+// Place the pack at offsets from `base`; index 4 in the offsets list is
+// where the player sits in the cover composition, so callers pass the
+// player's own offset at their kart index (0). Speeds are race pace.
+function stagePack(base, offsets) {
+  const lateral = [0.6, -2.4, 2.8, -4.4, 4.6, -1.2, 1.8, -3.4];
+  state.karts.forEach((kart, i) => {
+    kart.s = base + offsets[i];
+    kart.d = lateral[i];
+    kart.speed = 30 - Math.abs(offsets[i]) * 0.02;
+    kart.lap = 2;
+    kart.lapStart = 13;
+  });
+  state.standings = [...state.karts].sort((a, b) => b.s - a.s);
+  state.standings.forEach((k, i) => { k.place = i + 1; });
+}
+
+function snapCamera() {
+  const player = playerKart(state);
+  cam = makeCamera();
+  cam.s = player.s - 13.5;
+  cam.d = player.d * 0.55;
+  updateCamera(cam, state, player, 1);
+  updateCamera(cam, state, player, 1);
+}
+
+// -------------------------------------------------------------------- loop
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(0.05, Math.max(0.001, (now - frame.last) / 1000 || 0.016));
+  frame.last = now;
+  time += dt;
+  const player = playerKart(state);
+
+  if (!shot && !paused) {
+    if (mode === 'title') {
+      // Attract mode: the whole field races itself behind the title.
+      stepRace(state, null, dt);
+      state.events.length = 0;
+      if (state.phase === 'finished' || state.raceTime > 75) {
+        startRace((cup.raceIndex + 1) % 3, true);
+        state.phase = 'racing';
+        state.countdownT = 0;
+        for (const k of state.karts) { k.s += 140; k.speed = 28; }
+      }
+    } else if (mode === 'race') {
+      stepRace(state, readPlayerInput(), dt);
+      drainEvents();
+      if (state.phase === 'finished' && mode === 'race') {
+        awardCupPoints();
+        mode = 'results';
+        resultsAt = time;
+        confetti(70);
+      }
+    } else if (mode === 'results') {
+      // Karts keep cruising behind the podium.
+      for (const kart of state.karts) kart.s += kart.speed * dt * 0.4;
+    }
+    ambientParticles(dt);
+    stepParticles(particles, dt);
+    if (itemBanner) {
+      itemBanner.t -= dt;
+      if (itemBanner.t <= 0) itemBanner = null;
+    }
+  }
+
+  updateCamera(cam, state, player, shot ? 1 : dt);
+  drawScene(ctx, state, cam, player, time);
+  drawParticles(ctx, particles);
+
+  if (mode === 'title') {
+    drawTitle(ctx, cup, time);
+  } else if (mode === 'results') {
+    drawResults(ctx, state, cup, time);
+  } else {
+    drawHud(ctx, state, player, time, {
+      muted: audio.muted,
+      hidePosition: state.phase === 'countdown',
+    });
+    if (state.phase === 'countdown') drawCountdown(ctx, state);
+    if (itemBanner) drawBanner(ctx, itemBanner.text, itemBanner.t);
+    if (paused) drawPaused(ctx);
+  }
+
+  audio.updateEngine(player.speed, player.boostT > 0,
+    mode === 'race' && state.phase === 'racing');
+}
+frame.last = performance.now();
+
+// --------------------------------------------------------------------- boot
+if (shot) {
+  setupShot(shot);
+} else {
+  mode = 'title';
+  startRace(0, true);
+  state.phase = 'racing';
+  state.countdownT = 0;
+  for (const k of state.karts) { k.s += 150; k.speed = 28; }
+}
 requestAnimationFrame(frame);

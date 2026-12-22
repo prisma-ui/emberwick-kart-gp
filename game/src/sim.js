@@ -1,377 +1,540 @@
-// Race simulation for Emberwick Kart GP. Pure logic, no DOM: the browser
-// renders it, and Node runs the same code for autopilot balance tests.
-// Karts live in (s, d) track coordinates; see tracks.js.
+// sim.js — the pure race simulation for Emberwick Kart GP.
+// No DOM, no canvas, no audio: the same module drives the browser game and
+// the headless Node balance tests. Karts live in track coordinates
+// (s = metres along the centreline, d = metres left of it), which makes
+// laps, places, items and collisions simple and robust.
 
-import { buildTrack, pointAt, wrapS, sDelta, itemBoxRows, boostPads, inShortcut } from './tracks.js';
+import {
+  getTrack, pointAt, curveAhead, inShortcut, mulberry32, clamp,
+  ROAD_HALF_WIDTH, WALL_D,
+} from './tracks.js';
 
-export const RACERS = [
-  { name: 'You', color: '#ff5964', accent: '#ffe74c', skill: 1.0 },
-  { name: 'Pippa', color: '#35a7ff', accent: '#ffffff', skill: 0.985 },
-  { name: 'Bram', color: '#ffb347', accent: '#5b2a86', skill: 0.975 },
-  { name: 'Noor', color: '#2ee6a8', accent: '#073b4c', skill: 0.968 },
-  { name: 'Vex', color: '#9b5de5', accent: '#f1fa8c', skill: 0.962 },
-  { name: 'Momo', color: '#ff8fab', accent: '#590d22', skill: 0.955 },
-  { name: 'Tarn', color: '#8ac926', accent: '#1b4332', skill: 0.948 },
-  { name: 'Sable', color: '#f4f1de', accent: '#e07a5f', skill: 0.94 },
-];
-
+export const KART_COUNT = 8;
+export const CUP_POINTS = [10, 8, 6, 5, 4, 3, 2, 1];
 export const ITEMS = {
-  comet: { label: 'Comet Boost', glyph: '»', blurb: 'A burst of starlight speed.' },
-  bubble: { label: 'Bubble Shield', glyph: '○', blurb: 'Blocks one hit, then pops.' },
-  slick: { label: 'Ink Slick', glyph: '●', blurb: 'Dropped behind you. Spin city.' },
-  seeker: { label: 'Firefly Seeker', glyph: '✦', blurb: 'Homes on the kart ahead.' },
-  lantern: { label: 'Lantern Glow', glyph: '☀', blurb: 'Fast, glowing, untouchable.' },
+  boost: { name: 'Comet Boost', blurb: 'A burst of comet fire.' },
+  shield: { name: 'Bubble Shield', blurb: 'Blocks one hit.' },
+  slick: { name: 'Ink Slick', blurb: 'Drop it behind you.' },
+  seeker: { name: 'Firefly Seeker', blurb: 'Homes on the kart ahead.' },
+  glow: { name: 'Lantern Glow', blurb: 'Invincible, fast, bowls rivals.' },
 };
 
-// Comeback-weighted item table: leaders get defence, trailers get rockets.
-function rollItem(rand, place, field) {
-  const t = field <= 1 ? 0 : (place - 1) / (field - 1); // 0 leader, 1 last
-  const table = [
-    ['comet', 0.30 + 0.25 * t],
-    ['bubble', 0.30 - 0.18 * t],
-    ['slick', 0.24 - 0.14 * t],
-    ['seeker', 0.10 + 0.22 * t],
-    ['lantern', 0.01 + 0.14 * t * t],
-  ];
-  let sum = 0;
-  for (const [, w] of table) sum += w;
-  let r = rand() * sum;
-  for (const [id, w] of table) { r -= w; if (r <= 0) return id; }
-  return 'comet';
-}
+// The festival field: the player plus seven named rivals, each with their
+// own colours, number and skill. Skill scales top speed and corner speed.
+export const RACERS = [
+  { name: 'You', color: '#ffcf3f', accent: '#232946', number: 7, skill: 1.0 },
+  { name: 'Mira', color: '#ef476f', accent: '#ffffff', number: 3, skill: 0.985 },
+  { name: 'Juno', color: '#06d6a0', accent: '#073b4c', number: 11, skill: 0.975 },
+  { name: 'Pip', color: '#4cc9f0', accent: '#ffffff', number: 5, skill: 0.965 },
+  { name: 'Sable', color: '#9b5de5', accent: '#f1fa8c', number: 13, skill: 0.955 },
+  { name: 'Rocco', color: '#f15bb5', accent: '#232946', number: 9, skill: 0.945 },
+  { name: 'Wren', color: '#8ac926', accent: '#ffffff', number: 21, skill: 0.935 },
+  { name: 'Otto', color: '#ff8c42', accent: '#5a2d0c', number: 17, skill: 0.92 },
+];
 
-export function mulberry(seed) {
-  let a = seed >>> 0;
-  return function () {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+// Grid slots: two columns, staggered. The player starts 5th so there is
+// always a pack to chase and a pack breathing down their neck.
+const GRID = [
+  { back: 26, d: -2.6 }, // player slot is overwritten below
+  { back: 8, d: -2.6 }, { back: 8, d: 2.6 },
+  { back: 14, d: -2.6 }, { back: 14, d: 2.6 },
+  { back: 20, d: -2.6 }, { back: 20, d: 2.6 },
+  { back: 26, d: 2.6 },
+];
+const PLAYER_GRID = { back: 20, d: -2.6 };
+
+const TUNING = {
+  playerTopSpeed: 36.2,
+  aiTopSpeed: 35.2,
+  accel: 16.5, // m/s^2 at a standstill, tapering near top speed
+  brakeDecel: 26,
+  coastDecel: 5.5,
+  reverseTop: 8,
+  offroadTop: 15.5,
+  shortcutTop: 24,
+  shortcutRate: 1.38, // progress multiplier inside the shortcut strip
+  boostTop: 45,
+  miniTurboTop: [41, 45],
+  glowTop: 42,
+  cornerLatAccel: 26.5, // v = sqrt(latAccel / |curve|)
+  centrifugal: 0.011,
+  steerLatSpeed: 11.5,
+  spinSeconds: 1.25,
+};
+
+function makeKart(def, index, isPlayer) {
+  const slot = isPlayer ? PLAYER_GRID : GRID[index];
+  return {
+    id: index, name: def.name, color: def.color, accent: def.accent,
+    number: def.number, skill: def.skill, isPlayer,
+    s: -slot.back, d: slot.d, vd: 0, speed: 0,
+    steerVis: 0, lean: 0, place: index + 1,
+    lap: 1, lapStart: 0, lastLap: null, bestLap: null,
+    item: null, itemAge: 0, itemDelay: 2,
+    shieldT: 0, boostT: 0, boostTop: TUNING.boostTop, spinT: 0, glowT: 0,
+    drifting: false, driftDir: 0, driftCharge: 0,
+    finished: false, finishTime: null, offroad: false, shortcut: false,
+    aiWobble: 0, aiOffset: 0, aiThinkT: 0,
   };
 }
 
-const TOP_SPEED = 46;        // m/s, about 165 km/h on the HUD
-const BOOST_SPEED = 60;
-const ACCEL = 21;
-const BRAKE = 34;
+// Create a fresh race on one circuit. opts: { seed, autopilot } — autopilot
+// hands the player kart to the AI (attract mode and balance tests).
+export function createRace(trackIndex, opts = {}) {
+  const track = getTrack(trackIndex);
+  const rng = mulberry32(opts.seed ?? 1);
+  const karts = RACERS.map((def, i) => makeKart(def, i, i === 0));
+  for (const k of karts) {
+    k.aiWobble = rng() * Math.PI * 2;
+    k.aiOffset = (rng() - 0.5) * 2.4;
+  }
+  const boxes = [];
+  for (const rowS of track.boxRows) {
+    for (let i = 0; i < 5; i++) {
+      boxes.push({ s: rowS, d: -5 + i * 2.5, active: true, respawnT: 0, spin: rng() * 6 });
+    }
+  }
+  const state = {
+    track, trackIndex, rng,
+    phase: 'countdown', // countdown -> racing -> finished
+    countdownT: 3.6, time: 0, raceTime: 0,
+    karts, boxes, slicks: [], seekers: [], events: [],
+    autopilot: !!opts.autopilot,
+    playerFinishedAt: null, banner: null, bannerT: 0,
+  };
+  updatePlaces(state);
+  return state;
+}
 
-export function createRace(trackDef, seed = 1, laps = trackDef.laps) {
-  const track = buildTrack(trackDef);
-  const rand = mulberry(seed * 7919 + 13);
-  const karts = RACERS.map((r, i) => {
-    const row = Math.floor(i / 2), col = i % 2;
-    return {
-      id: i, name: r.name, color: r.color, accent: r.accent, skill: r.skill,
-      isPlayer: i === 0,
-      s: -14 - row * 9, d: (col === 0 ? -1 : 1) * track.width * 0.24,
-      speed: 0, steerVis: 0, yaw: 0, total: -14 - row * 9,
-      lap: 1, place: i + 1, finished: false, finishTime: 0,
-      item: null, shield: 0, boost: 0, glow: 0, spin: 0, drift: 0, driftCharge: 0,
-      offroad: false, shortcutting: false, aiPhase: rand() * Math.PI * 2,
-      aiItemTimer: 2 + rand() * 4, wrongWay: 0, bestLap: 0, lapStart: 0,
-    };
+export function playerKart(state) { return state.karts[0]; }
+
+// Places from total progress; finishers rank by finish time ahead of all.
+export function updatePlaces(state) {
+  const sorted = [...state.karts].sort((a, b) => {
+    if (a.finished && b.finished) return a.finishTime - b.finishTime;
+    if (a.finished) return -1;
+    if (b.finished) return 1;
+    return b.s - a.s;
   });
-  // Player starts mid-grid so the opening lap is a fight, not a parade.
-  const player = karts[0];
-  const swap = karts[5];
-  [player.s, swap.s] = [swap.s, player.s];
-  [player.d, swap.d] = [swap.d, player.d];
-  [player.total, swap.total] = [swap.total, player.total];
-
-  const race = {
-    track, laps, karts, rand, time: 0, phase: 'countdown', count: 3.999,
-    hazards: [], seekers: [], events: [],
-    boxes: itemBoxRows(track).flatMap((s) =>
-      [-0.3, 0, 0.3].map((f) => ({ s, d: f * track.width, taken: 0 }))),
-    pads: boostPads(track),
-    playerInput: { steer: 0, throttle: 0, brake: 0, drift: false, useItem: false },
-    standings: [],
-  };
-  updatePlaces(race);
-  return race;
+  sorted.forEach((k, i) => { k.place = i + 1; });
+  state.standings = sorted;
+  return sorted;
 }
 
-function emit(race, type, kart, extra = {}) {
-  race.events.push({ type, kartId: kart ? kart.id : -1, at: race.time, ...extra });
+// Comeback-weighted item roll: leaders get defence, tail-enders get fireworks.
+export function rollItem(state, kart) {
+  const r = state.rng();
+  const p = kart.place;
+  if (p === 1) return r < 0.45 ? 'shield' : r < 0.8 ? 'slick' : 'boost';
+  if (p <= 3) return r < 0.3 ? 'boost' : r < 0.55 ? 'shield' : r < 0.8 ? 'slick' : 'seeker';
+  if (p <= 5) return r < 0.35 ? 'boost' : r < 0.6 ? 'seeker' : r < 0.8 ? 'shield' : 'slick';
+  return r < 0.3 ? 'glow' : r < 0.6 ? 'seeker' : r < 0.9 ? 'boost' : 'shield';
 }
 
-export function useItem(race, kart) {
-  if (!kart.item || kart.spin > 0 || kart.finished) return;
+function emit(state, type, kart, extra = {}) {
+  state.events.push({ type, kartId: kart ? kart.id : -1, ...extra });
+}
+
+// Apply a hit to a kart unless shield or glow says otherwise.
+// Returns true when the kart actually spun.
+export function hitKart(state, kart, source) {
+  if (kart.finished || kart.spinT > 0) return false;
+  if (kart.glowT > 0) { emit(state, 'glowBlock', kart); return false; }
+  if (kart.shieldT > 0) {
+    kart.shieldT = 0;
+    emit(state, 'shieldBlock', kart, { source });
+    return false;
+  }
+  kart.spinT = TUNING.spinSeconds;
+  kart.drifting = false;
+  kart.driftCharge = 0;
+  emit(state, 'spin', kart, { source });
+  return true;
+}
+
+// Fire the held item. Shared by the player and every AI driver.
+export function useItem(state, kart) {
+  if (!kart.item || kart.spinT > 0 || state.phase !== 'racing') return false;
   const item = kart.item;
   kart.item = null;
-  if (item === 'comet') { kart.boost = Math.max(kart.boost, 1.6); emit(race, 'boost', kart); }
-  if (item === 'bubble') { kart.shield = 9; emit(race, 'shield', kart); }
-  if (item === 'lantern') { kart.glow = 5.5; kart.boost = Math.max(kart.boost, 5.5); emit(race, 'glow', kart); }
-  if (item === 'slick') {
-    race.hazards.push({ s: wrapS(race.track, kart.s - 4), d: kart.d, owner: kart.id, age: 0 });
-    emit(race, 'slick', kart);
+  if (item === 'boost') {
+    kart.boostT = Math.max(kart.boostT, 2.2);
+    kart.boostTop = TUNING.boostTop;
+  } else if (item === 'shield') {
+    kart.shieldT = 20;
+  } else if (item === 'glow') {
+    kart.glowT = 6;
+    kart.boostT = Math.max(kart.boostT, 6);
+    kart.boostTop = TUNING.glowTop;
+  } else if (item === 'slick') {
+    state.slicks.push({
+      s: kart.s - 4, d: kart.d, ownerId: kart.id, age: 0, life: 25,
+    });
+  } else if (item === 'seeker') {
+    const ahead = state.karts
+      .filter((k) => k !== kart && !k.finished && k.s > kart.s + 4)
+      .sort((a, b) => a.s - b.s)[0];
+    state.seekers.push({
+      s: kart.s + 4, d: kart.d, speed: 47, ownerId: kart.id,
+      targetId: ahead ? ahead.id : -1, life: 7,
+    });
   }
-  if (item === 'seeker') {
-    race.seekers.push({ s: kart.s + 3, d: kart.d, owner: kart.id, speed: kart.speed + 16, life: 9 });
-    emit(race, 'seeker', kart);
-  }
+  emit(state, 'useItem', kart, { item });
+  return true;
 }
 
-function hitKart(race, kart, cause) {
-  if (kart.finished || kart.spin > 0) return;
-  if (kart.glow > 0) { emit(race, 'shrugged', kart, { cause }); return; }
-  if (kart.shield > 0) {
-    kart.shield = 0;
-    emit(race, 'shieldPop', kart, { cause });
-    return;
-  }
-  kart.spin = 1.25; // exactly one full spin, every time
-  kart.boost = 0; kart.drift = 0; kart.driftCharge = 0;
-  emit(race, 'spin', kart, { cause });
-}
+// ------------------------------------------------------------- AI driving
+// One AI brain for rivals and for the autopilot. Returns an input frame in
+// exactly the shape a human produces, so balance tests are honest.
+export function aiInputFor(state, kart, dt) {
+  const track = state.track;
+  kart.aiThinkT -= dt;
+  const here = pointAt(track, kart.s, 0);
+  let targetD = here.line + kart.aiOffset * 0.5 +
+    Math.sin(state.time * 0.35 + kart.aiWobble) * 0.7;
 
-// AI driver: aims at a racing line that opens corners, brakes for curvature,
-// dodges ink, and spends items on a personality timer.
-export function aiControl(race, kart, dt) {
-  const track = race.track;
-  const ahead = pointAt(track, kart.s + 26 + kart.speed * 0.55);
-  const here = pointAt(track, kart.s + 6);
-  const curve = ahead.curve * 0.7 + here.curve * 0.3;
-  let targetD = Math.max(-1, Math.min(1, curve * 6.5)) * track.width * 0.34;
-  targetD += Math.sin(race.time * 0.35 + kart.aiPhase) * 1.1;
-
-  for (const hz of race.hazards) {
-    const gap = sDelta(track, kart.s, hz.s);
-    if (gap > 0 && gap < 30 && Math.abs(hz.d - kart.d) < 3.4) {
-      targetD = hz.d + (kart.d >= hz.d ? 4.6 : -4.6);
+  // Dodge ink slicks sitting on the line ahead.
+  for (const slick of state.slicks) {
+    const ds = slick.s - kart.s;
+    if (ds > 2 && ds < 26 && Math.abs(slick.d - kart.d) < 2.6) {
+      targetD = clamp(slick.d + (kart.d >= slick.d ? 4.2 : -4.2), -5.6, 5.6);
     }
   }
-  for (const other of race.karts) {
+  // Overtake: swing out around a kart directly ahead.
+  for (const other of state.karts) {
     if (other === kart) continue;
-    const gap = other.total - kart.total;
-    if (gap > 0 && gap < 9 && Math.abs(other.d - kart.d) < 2.6) {
-      targetD = other.d + (kart.d >= other.d ? 3.6 : -3.6);
+    const ds = other.s - kart.s;
+    if (ds > 1 && ds < 15 && Math.abs(other.d - kart.d) < 2.1) {
+      targetD = clamp(other.d + (kart.d >= other.d ? 3.6 : -3.6), -5.8, 5.8);
     }
   }
-  const steer = Math.max(-1, Math.min(1, (targetD - kart.d) * 0.32));
-  const cornerSpeed = TOP_SPEED * Math.max(0.52, 1 - Math.abs(curve) * 2.6);
-  const wantDrift = Math.abs(curve) > 0.16 && kart.speed > 30 && Math.abs(steer) > 0.45;
-
-  kart.aiItemTimer -= dt;
-  if (kart.item && kart.aiItemTimer <= 0) {
-    useItem(race, kart);
-    kart.aiItemTimer = 3 + race.rand() * 5;
+  // A glowing rival behind is best avoided sideways.
+  for (const other of state.karts) {
+    if (other === kart || other.glowT <= 0) continue;
+    const ds = kart.s - other.s;
+    if (ds > 0 && ds < 18) targetD = clamp(kart.d + (kart.d >= other.d ? 4 : -4), -5.8, 5.8);
   }
-  return {
-    steer,
-    throttle: kart.speed < cornerSpeed * kart.skill + 6 ? 1 : 0.25,
-    brake: kart.speed > cornerSpeed * kart.skill + 9 ? 1 : 0,
-    drift: wantDrift,
-    useItem: false,
-  };
+
+  const desiredVd = clamp((targetD - kart.d) * 1.35, -9.5, 9.5);
+  const steer = clamp(desiredVd / TUNING.steerLatSpeed, -1, 1);
+
+  // Brake for the tightest curvature in the braking zone ahead.
+  let worst = 0;
+  for (const look of [14, 28, 44, 62]) {
+    worst = Math.max(worst, Math.abs(curveAhead(track, kart.s, look)));
+  }
+  const lat = TUNING.cornerLatAccel * (0.82 + kart.skill * 0.3);
+  const cornerTop = worst > 0.0008 ? Math.sqrt(lat / worst) : 60;
+  const throttle = kart.speed > cornerTop + 1.5 ? -1 : 1;
+
+  // Item timing: hold briefly, then use with a little situational sense.
+  let use = false;
+  if (kart.item && kart.itemAge > kart.itemDelay) {
+    const rivalBehind = state.karts.some(
+      (k) => k !== kart && kart.s - k.s > 0 && kart.s - k.s < 30);
+    const rivalAhead = state.karts.some(
+      (k) => k !== kart && k.s - kart.s > 4 && k.s - kart.s < 130);
+    if (kart.item === 'slick') use = rivalBehind || kart.itemAge > 7;
+    else if (kart.item === 'seeker') use = rivalAhead;
+    else if (kart.item === 'boost') use = worst < 0.012 || kart.itemAge > 6;
+    else use = true;
+  }
+  return { steer, throttle, drift: false, useItem: use };
 }
 
-// The autopilot is just the AI driving the player's kart with perfect lines;
-// balance tests use it to prove a good driver can win and items matter.
-export function autopilotControl(race, kart, dt) {
-  const c = aiControl(race, kart, dt);
-  if (kart.item && race.time > 4) useItem(race, kart);
-  return c;
+// ------------------------------------------------------------ kart physics
+function topSpeedFor(state, kart) {
+  let top = kart.isPlayer
+    ? TUNING.playerTopSpeed
+    : TUNING.aiTopSpeed * kart.skill;
+  // Mild rubber-banding keeps the pack honest without deciding the race:
+  // rivals far behind the player gain a little, runaway leaders ease off.
+  if (!kart.isPlayer) {
+    const gap = playerKart(state).s - kart.s;
+    top *= 1 + clamp(gap / 900, -0.025, 0.035);
+  }
+  if (kart.boostT > 0) top = Math.max(top, kart.boostTop);
+  if (kart.glowT > 0) top = Math.max(top, TUNING.glowTop);
+  if (kart.shortcut) top = Math.min(top, Math.max(TUNING.shortcutTop, kart.boostT > 0 ? 30 : 0));
+  else if (kart.offroad && kart.boostT <= 0 && kart.glowT <= 0) {
+    top = Math.min(top, TUNING.offroadTop);
+  }
+  return top;
 }
 
-function stepKart(race, kart, input, dt) {
-  const track = race.track;
-  const half = track.width / 2;
-  const pt = pointAt(track, kart.s);
-  kart.shortcutting = inShortcut(track, kart.s, kart.d);
-  kart.offroad = Math.abs(kart.d) > half && !kart.shortcutting;
+function stepKart(state, kart, input, dt) {
+  const track = state.track;
+  kart.itemAge += dt;
+  kart.shieldT = Math.max(0, kart.shieldT - dt);
+  kart.boostT = Math.max(0, kart.boostT - dt);
+  kart.glowT = Math.max(0, kart.glowT - dt);
+  kart.offroad = Math.abs(kart.d) > ROAD_HALF_WIDTH;
+  kart.shortcut = inShortcut(track, kart.s, kart.d);
 
-  if (kart.boost > 0) kart.boost -= dt;
-  if (kart.shield > 0) kart.shield -= dt;
-  if (kart.glow > 0) kart.glow -= dt;
+  if (input.useItem) useItem(state, kart);
 
-  // Drift: hold drift while steering at speed to charge a mini-turbo.
-  const drifting = input.drift && Math.abs(input.steer) > 0.25 && kart.speed > 24 && kart.spin <= 0;
-  if (drifting) {
-    if (kart.drift === 0) kart.drift = Math.sign(input.steer);
-    kart.driftCharge = Math.min(2.2, kart.driftCharge + dt);
-  } else if (kart.drift !== 0) {
-    if (kart.driftCharge > 0.85) {
-      kart.boost = Math.max(kart.boost, kart.driftCharge > 1.7 ? 1.5 : 0.8);
-      emit(race, 'miniTurbo', kart, { tier: kart.driftCharge > 1.7 ? 2 : 1 });
-    }
-    kart.drift = 0; kart.driftCharge = 0;
-  }
-
-  let top = TOP_SPEED * (kart.isPlayer ? 1 : kart.skill);
-  if (kart.boost > 0 || kart.glow > 0) top = BOOST_SPEED;
-  if (kart.offroad) top = Math.min(top, 24);
-  if (kart.shortcutting) top = Math.min(top, 38);
-
-  if (kart.spin > 0) {
-    kart.spin -= dt;
-    kart.speed = Math.max(6, kart.speed - 30 * dt);
-    kart.yaw += dt * (Math.PI * 2 / 1.25);
-    if (kart.spin <= 0) kart.yaw = 0;
-  } else {
-    if (input.throttle > 0) kart.speed += ACCEL * input.throttle * dt * (1 - kart.speed / (top * 1.25));
-    if (input.brake > 0) kart.speed -= BRAKE * input.brake * dt;
-    if (input.throttle === 0 && input.brake === 0) kart.speed -= 7 * dt;
-    if (kart.speed > top) kart.speed = Math.max(top, kart.speed - 26 * dt);
-    kart.speed = Math.max(0, Math.min(BOOST_SPEED + 4, kart.speed));
-
-    // Steering moves the kart across the road; corners throw it outward.
-    const grip = kart.drift !== 0 ? 1.45 : 1;
-    const latSpeed = input.steer * (7.5 + kart.speed * 0.16) * grip;
-    const centrifugal = -pt.curve * kart.speed * kart.speed * 0.011;
-    kart.d += (latSpeed + centrifugal) * dt;
-    kart.steerVis += ((input.steer + (kart.drift * 0.55)) - kart.steerVis) * Math.min(1, dt * 9);
-    kart.yaw = kart.steerVis * 0.42;
-  }
-
-  const wall = half + 8.5;
-  if (Math.abs(kart.d) > wall) {
-    kart.d = Math.sign(kart.d) * wall;
-    kart.speed *= 0.985;
-    if (kart.isPlayer) emit(race, 'wall', kart);
-  }
-
-  const progressRate = kart.shortcutting ? 1.22 : 1;
-  const ds = kart.speed * dt * progressRate;
-  kart.s += ds;
-  kart.total += ds;
-
-  // Lap counting on total distance keeps it honest through shortcuts.
-  const lapNow = Math.floor(kart.total / track.length) + 1;
-  if (lapNow > kart.lap && !kart.finished) {
-    const lapTime = race.time - kart.lapStart;
-    if (kart.lap >= 1 && lapTime > 5 && (kart.bestLap === 0 || lapTime < kart.bestLap)) kart.bestLap = lapTime;
-    kart.lapStart = race.time;
-    kart.lap = lapNow;
-    if (kart.lap > race.laps) {
-      kart.finished = true;
-      kart.finishTime = race.time;
-      emit(race, 'finish', kart);
+  if (kart.spinT > 0) {
+    kart.spinT -= dt;
+    kart.speed = Math.max(0, kart.speed - 30 * dt);
+    kart.vd *= Math.max(0, 1 - 4 * dt);
+  } else if (state.phase === 'racing' || kart.finished) {
+    const top = topSpeedFor(state, kart);
+    if (kart.finished) {
+      // Finishers cruise on so the results backdrop stays alive.
+      kart.speed += clamp(20 - kart.speed, -8 * dt, 6 * dt);
+    } else if (input.throttle > 0) {
+      const taper = clamp(1 - kart.speed / (top * 1.25), 0.12, 1);
+      kart.speed += TUNING.accel * taper * dt;
+      if (kart.speed > top) kart.speed = Math.max(top, kart.speed - 14 * dt);
+    } else if (input.throttle < 0) {
+      if (kart.speed > 0.6) kart.speed -= TUNING.brakeDecel * dt;
+      else kart.speed = Math.max(-TUNING.reverseTop, kart.speed - 9 * dt);
     } else {
-      emit(race, 'lap', kart, { lap: kart.lap });
+      kart.speed -= Math.sign(kart.speed) *
+        Math.min(Math.abs(kart.speed), TUNING.coastDecel * dt);
+    }
+    // Offroad drag bites even under power.
+    if (kart.offroad && !kart.shortcut && kart.boostT <= 0 && kart.glowT <= 0 &&
+        kart.speed > TUNING.offroadTop) {
+      kart.speed = Math.max(TUNING.offroadTop, kart.speed - 22 * dt);
+    }
+  }
+
+  // Steering: lateral velocity chases the driver's demand. Drifting (held
+  // shift while steering at speed) sharpens the slide and charges a
+  // mini-turbo; releasing it fires the boost.
+  const speedFactor = clamp(Math.abs(kart.speed) / 18, 0, 1);
+  const wantDrift = input.drift && Math.abs(input.steer) > 0.25 &&
+    kart.speed > 14 && kart.spinT <= 0 && state.phase === 'racing';
+  if (wantDrift && !kart.drifting) {
+    kart.drifting = true;
+    kart.driftDir = Math.sign(input.steer);
+    kart.driftCharge = 0;
+  }
+  if (kart.drifting) {
+    if (!input.drift || kart.speed < 9 || kart.spinT > 0) {
+      const tier = kart.driftCharge >= 1.6 ? 2 : kart.driftCharge >= 0.7 ? 1 : 0;
+      if (tier > 0) {
+        kart.boostT = Math.max(kart.boostT, tier === 2 ? 1.6 : 0.9);
+        kart.boostTop = TUNING.miniTurboTop[tier - 1];
+        emit(state, 'miniTurbo', kart, { tier });
+      }
+      kart.drifting = false;
+      kart.driftCharge = 0;
+    } else {
+      kart.driftCharge += dt * (0.75 + Math.abs(input.steer) * 0.55);
+      kart.speed = Math.max(12, kart.speed - 1.6 * dt);
+    }
+  }
+  const latDemand = kart.drifting
+    ? kart.driftDir * TUNING.steerLatSpeed * 1.18
+    : input.steer * TUNING.steerLatSpeed * speedFactor *
+      Math.sign(kart.speed || 1);
+  const response = kart.drifting ? 3.2 : 5.2;
+  kart.vd += (latDemand - kart.vd) * Math.min(1, response * dt);
+
+  // Centrifugal push: fast corners shove the kart toward the outside.
+  const here = pointAt(track, kart.s, 0);
+  kart.vd -= here.curve * kart.speed * Math.abs(kart.speed) *
+    TUNING.centrifugal * dt * (kart.drifting ? 0.45 : 1);
+
+  kart.d += kart.vd * dt;
+  if (kart.d > WALL_D) { kart.d = WALL_D; kart.vd = Math.min(kart.vd, 0); kart.speed *= 1 - 0.7 * dt; }
+  if (kart.d < -WALL_D) { kart.d = -WALL_D; kart.vd = Math.max(kart.vd, 0); kart.speed *= 1 - 0.7 * dt; }
+
+  const rate = kart.shortcut ? TUNING.shortcutRate : 1;
+  kart.s += kart.speed * rate * dt;
+  kart.steerVis += (input.steer - kart.steerVis) * Math.min(1, 9 * dt);
+  kart.lean = clamp(kart.vd * 0.035 + (kart.drifting ? kart.driftDir * 0.22 : 0), -0.5, 0.5);
+
+  // Lap bookkeeping against total progress.
+  const lapNow = Math.floor(Math.max(0, kart.s) / track.length) + 1;
+  if (lapNow > kart.lap && state.phase === 'racing') {
+    const lapTime = state.raceTime - kart.lapStart;
+    if (kart.lap >= 1 && kart.s > track.length) {
+      kart.lastLap = lapTime;
+      if (!kart.bestLap || lapTime < kart.bestLap) kart.bestLap = lapTime;
+    }
+    kart.lapStart = state.raceTime;
+    kart.lap = lapNow;
+    emit(state, 'lap', kart, { lap: lapNow });
+    if (kart.isPlayer && lapNow === track.laps) {
+      state.banner = 'FINAL LAP!';
+      state.bannerT = 2.4;
+    }
+  }
+  if (!kart.finished && kart.s >= track.laps * track.length &&
+      state.phase === 'racing') {
+    kart.finished = true;
+    kart.finishTime = state.raceTime;
+    emit(state, 'finish', kart, { place: kart.place });
+    if (kart.isPlayer) state.playerFinishedAt = state.raceTime;
+  }
+}
+
+// Kart-on-kart contact: a firm shove apart, a little speed exchanged, and a
+// glowing kart bowls straight through whoever it touches.
+function resolveContacts(state) {
+  const karts = state.karts;
+  for (let i = 0; i < karts.length; i++) {
+    for (let j = i + 1; j < karts.length; j++) {
+      const a = karts[i], b = karts[j];
+      const ds = b.s - a.s, dd = b.d - a.d;
+      if (Math.abs(ds) > 3.4 || Math.abs(dd) > 2.0) continue;
+      if (a.glowT > 0 && b.glowT <= 0) { hitKart(state, b, 'glow'); continue; }
+      if (b.glowT > 0 && a.glowT <= 0) { hitKart(state, a, 'glow'); continue; }
+      const push = (2.0 - Math.abs(dd)) * 0.5 * Math.sign(dd || 1);
+      a.d -= push; b.d += push;
+      a.vd -= push * 2.2; b.vd += push * 2.2;
+      const avg = (a.speed + b.speed) / 2;
+      a.speed += (avg - a.speed) * 0.18;
+      b.speed += (avg - b.speed) * 0.18;
+      if (a.isPlayer || b.isPlayer) emit(state, 'bump', a.isPlayer ? a : b);
     }
   }
 }
 
-function interact(race, dt) {
-  const track = race.track;
-  for (const box of race.boxes) {
-    if (box.taken > 0) { box.taken -= dt; continue; }
-    for (const kart of race.karts) {
-      if (kart.item || kart.finished) continue;
-      if (Math.abs(sDelta(track, kart.s, box.s)) < 2.4 && Math.abs(kart.d - box.d) < 2.3) {
-        kart.item = rollItem(race.rand, kart.place, race.karts.length);
-        box.taken = 6;
-        emit(race, 'pickup', kart, { item: kart.item });
+// Item boxes, boost pads, ink slicks and firefly seekers.
+function stepPickupsAndHazards(state, dt) {
+  const track = state.track;
+  for (const box of state.boxes) {
+    if (!box.active) {
+      box.respawnT -= dt;
+      if (box.respawnT <= 0) box.active = true;
+      continue;
+    }
+    for (const kart of state.karts) {
+      if (kart.item || kart.finished || kart.spinT > 0) continue;
+      const lapBase = Math.floor(Math.max(0, kart.s) / track.length) * track.length;
+      const boxS = lapBase + box.s;
+      const ds = Math.min(Math.abs(kart.s - boxS), Math.abs(kart.s - (boxS + track.length)));
+      if (ds < 2.4 && Math.abs(kart.d - box.d) < 1.7) {
+        box.active = false;
+        box.respawnT = 6;
+        kart.item = rollItem(state, kart);
+        kart.itemAge = 0;
+        kart.itemDelay = 1 + state.rng() * 3;
+        emit(state, 'pickup', kart, { item: kart.item });
         break;
       }
     }
   }
-  for (const pad of race.pads) {
-    for (const kart of race.karts) {
-      if (Math.abs(sDelta(track, kart.s, pad.s)) < 2.6 && Math.abs(kart.d - pad.d) < 2.6 && kart.boost <= 0.2) {
-        kart.boost = Math.max(kart.boost, 1.1);
-        emit(race, 'pad', kart);
+  for (const kart of state.karts) {
+    if (kart.finished || kart.spinT > 0) continue;
+    for (const pad of track.boostPads) {
+      const lapBase = Math.floor(Math.max(0, kart.s) / track.length) * track.length;
+      if (Math.abs(kart.s - (lapBase + pad.s)) < 3.2 &&
+          Math.abs(kart.d - pad.d) < 1.9 && kart.boostT < 0.4) {
+        kart.boostT = 1.25;
+        kart.boostTop = TUNING.boostTop;
+        emit(state, 'pad', kart);
       }
     }
   }
-  for (const hz of race.hazards) {
-    hz.age += dt;
-    for (const kart of race.karts) {
-      if (kart.id === hz.owner && hz.age < 2.5) continue;
-      if (Math.abs(sDelta(track, kart.s, hz.s)) < 2.2 && Math.abs(kart.d - hz.d) < 2.2) {
-        hitKart(race, kart, 'slick');
-        hz.age = 999;
+  for (let i = state.slicks.length - 1; i >= 0; i--) {
+    const slick = state.slicks[i];
+    slick.age += dt;
+    slick.life -= dt;
+    if (slick.life <= 0) { state.slicks.splice(i, 1); continue; }
+    for (const kart of state.karts) {
+      if (kart.id === slick.ownerId && slick.age < 1.2) continue;
+      if (Math.abs(kart.s - slick.s) < 2.1 && Math.abs(kart.d - slick.d) < 1.6) {
+        // Consumed exactly once, whether it spins, is shielded or glowed past.
+        state.slicks.splice(i, 1);
+        hitKart(state, kart, 'slick');
+        break;
       }
     }
   }
-  race.hazards = race.hazards.filter((h) => h.age < 26);
-
-  for (const sk of race.seekers) {
-    sk.life -= dt;
-    let target = null, best = 1e9;
-    for (const kart of race.karts) {
-      if (kart.id === sk.owner || kart.finished) continue;
-      const gap = kart.total - (race.karts[sk.owner].total + (sk.s - race.karts[sk.owner].s));
-      if (gap > -4 && gap < best) { best = gap; target = kart; }
+  for (let i = state.seekers.length - 1; i >= 0; i--) {
+    const seeker = state.seekers[i];
+    seeker.life -= dt;
+    const target = state.karts[seeker.targetId];
+    if (seeker.life <= 0 || (target && target.finished)) {
+      state.seekers.splice(i, 1);
+      continue;
     }
-    sk.speed = Math.min(66, sk.speed + 22 * dt);
-    sk.s += sk.speed * dt;
-    if (target) sk.d += Math.max(-9 * dt, Math.min(9 * dt, (target.d - sk.d) * 3.2 * dt));
-    for (const kart of race.karts) {
-      if (kart.id === sk.owner || kart.finished) continue;
-      if (Math.abs(sDelta(track, kart.s, sk.s)) < 2.6 && Math.abs(kart.d - sk.d) < 2.6) {
-        hitKart(race, kart, 'seeker');
-        sk.life = 0;
+    if (target) {
+      seeker.d += clamp(target.d - seeker.d, -14 * dt, 14 * dt);
+      if (seeker.s >= target.s - 1.6 && Math.abs(seeker.d - target.d) < 2.4) {
+        state.seekers.splice(i, 1);
+        hitKart(state, target, 'seeker');
+        continue;
       }
+      if (seeker.s > target.s + 14) { state.seekers.splice(i, 1); continue; }
     }
-  }
-  race.seekers = race.seekers.filter((s) => s.life > 0);
-
-  // Kart-to-kart contact: shove sideways, trade a little speed, glow karts bowl through.
-  for (let i = 0; i < race.karts.length; i++) {
-    for (let j = i + 1; j < race.karts.length; j++) {
-      const a = race.karts[i], b = race.karts[j];
-      if (Math.abs(a.total - b.total) < 3.4 && Math.abs(a.d - b.d) < 2.5) {
-        const push = (a.d <= b.d ? -1 : 1) * 3.2 * dt;
-        a.d += push; b.d -= push;
-        if (a.glow > 0 && b.glow <= 0) hitKart(race, b, 'glow');
-        else if (b.glow > 0 && a.glow <= 0) hitKart(race, a, 'glow');
-        else {
-          const avg = (a.speed + b.speed) / 2;
-          a.speed += (avg - a.speed) * 0.25;
-          b.speed += (avg - b.speed) * 0.25;
-        }
-        if (a.isPlayer || b.isPlayer) emit(race, 'bump', a.isPlayer ? a : b);
-      }
-    }
+    seeker.s += seeker.speed * dt;
   }
 }
 
-function updatePlaces(race) {
-  const sorted = [...race.karts].sort((a, b) => {
-    if (a.finished && b.finished) return a.finishTime - b.finishTime;
-    if (a.finished) return -1;
-    if (b.finished) return 1;
-    return b.total - a.total;
-  });
-  sorted.forEach((kart, i) => { kart.place = i + 1; });
-  race.standings = sorted;
-}
-
-export function stepRace(race, dt, playerControl) {
-  race.events = [];
-  if (race.phase === 'countdown') {
-    race.count -= dt;
-    if (race.count <= 0) {
-      race.phase = 'racing';
-      race.time = 0;
-      for (const kart of race.karts) kart.lapStart = 0;
-      emit(race, 'go', null);
+// Advance the whole race. playerInput is ignored when autopilot is on.
+// Events accumulate in state.events for audio/particles; caller drains them.
+export function stepRace(state, playerInput, dt) {
+  state.time += dt;
+  state.bannerT = Math.max(0, state.bannerT - dt);
+  if (state.phase === 'countdown') {
+    const before = Math.ceil(state.countdownT);
+    state.countdownT -= dt;
+    const after = Math.ceil(state.countdownT);
+    if (after !== before && after >= 0) emit(state, 'countBeep', null, { n: after });
+    if (state.countdownT <= 0) {
+      state.phase = 'racing';
+      state.banner = 'GO!';
+      state.bannerT = 1.1;
+      emit(state, 'go', null);
+      for (const k of state.karts) k.lapStart = 0;
     }
-    return race;
+    return state;
   }
-  if (race.phase !== 'racing') return race;
-  race.time += dt;
+  if (state.phase !== 'racing') return state;
+  state.raceTime += dt;
 
-  for (const kart of race.karts) {
-    let input;
-    if (kart.finished) input = { steer: 0, throttle: 0.4, brake: 0, drift: false };
-    else if (kart.isPlayer) input = playerControl || race.playerInput;
-    else input = aiControl(race, kart, dt);
-    if (kart.isPlayer && input.useItem) useItem(race, kart);
-    stepKart(race, kart, input, dt);
+  for (const kart of state.karts) {
+    const input = kart.isPlayer && !state.autopilot
+      ? playerInput
+      : aiInputFor(state, kart, dt);
+    stepKart(state, kart, input, dt);
   }
-  interact(race, dt);
-  updatePlaces(race);
+  resolveContacts(state);
+  stepPickupsAndHazards(state, dt);
+  updatePlaces(state);
 
-  const player = race.karts[0];
-  if (player.finished || race.karts.every((k) => k.finished)) race.phase = 'finished';
-  return race;
+  // The race ends a few seconds after the player crosses the line; anyone
+  // still out gets a projected finish time from their remaining distance.
+  if (state.playerFinishedAt !== null &&
+      state.raceTime - state.playerFinishedAt > 3.5) {
+    finishRace(state);
+  } else if (state.karts.every((k) => k.finished)) {
+    finishRace(state);
+  }
+  return state;
 }
 
-export function formatTime(sec) {
-  if (!sec || sec <= 0) return '--:--.-';
-  const m = Math.floor(sec / 60), s = sec - m * 60;
-  return `${m}:${s.toFixed(1).padStart(4, '0')}`;
+export function finishRace(state) {
+  if (state.phase === 'finished') return state;
+  const total = state.track.laps * state.track.length;
+  for (const kart of state.karts) {
+    if (!kart.finished) {
+      const remaining = Math.max(0, total - kart.s);
+      kart.finishTime = state.raceTime + remaining / Math.max(12, kart.speed);
+      kart.projected = true;
+    }
+  }
+  state.phase = 'finished';
+  updatePlaces(state);
+  return state;
+}
+
+// Gap from a kart to the leader, in seconds (metres over current speed).
+export function gapToLeader(state, kart) {
+  const leader = state.standings[0];
+  if (!leader || leader === kart) return 0;
+  return Math.max(0, (leader.s - kart.s) / Math.max(14, kart.speed));
+}
+
+export function formatTime(seconds) {
+  if (seconds === null || seconds === undefined || !isFinite(seconds)) return '--:--.-';
+  const m = Math.floor(seconds / 60);
+  const s = seconds - m * 60;
+  return `${m}:${s < 10 ? '0' : ''}${s.toFixed(1)}`;
 }

@@ -1,79 +1,172 @@
-// Procedural WebAudio for Emberwick Kart GP: engine hum, item jingles and a
-// little festival melody. No audio files, everything is synthesised.
+// audio.js — fully procedural WebAudio: engine hum, item jingles, countdown
+// beeps and a gentle festival music loop. No audio files, no network.
+// Everything is created lazily on the first user gesture (browser policy)
+// and a single mute switch silences the master gain.
 
-let ctx = null, master = null, engineOsc = null, engineGain = null, muted = false;
-let melodyTimer = 0, melodyStep = 0;
+export function makeAudio() {
+  let ctx = null;
+  let master = null;
+  let engineOsc = null;
+  let engineGain = null;
+  let engineFilter = null;
+  let musicTimer = null;
+  let muted = false;
+  let step = 0;
 
-export function initAudio() {
-  if (ctx) { if (ctx.state === 'suspended') ctx.resume(); return; }
-  const AC = window.AudioContext || window.webkitAudioContext;
-  if (!AC) return;
-  ctx = new AC();
-  master = ctx.createGain();
-  master.gain.value = 0.5;
-  master.connect(ctx.destination);
-  engineOsc = ctx.createOscillator();
-  engineOsc.type = 'sawtooth';
-  engineGain = ctx.createGain();
-  engineGain.gain.value = 0;
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'lowpass'; filter.frequency.value = 620;
-  engineOsc.connect(filter); filter.connect(engineGain); engineGain.connect(master);
-  engineOsc.start();
-}
-
-export function setMuted(value) {
-  muted = value;
-  if (master) master.gain.value = muted ? 0 : 0.5;
-  return muted;
-}
-export function isMuted() { return muted; }
-
-function tone(freq, dur, type = 'sine', vol = 0.22, slideTo = null, delay = 0) {
-  if (!ctx || muted) return;
-  const t0 = ctx.currentTime + delay;
-  const osc = ctx.createOscillator(), gain = ctx.createGain();
-  osc.type = type;
-  osc.frequency.setValueAtTime(freq, t0);
-  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t0 + dur);
-  gain.gain.setValueAtTime(vol, t0);
-  gain.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
-  osc.connect(gain); gain.connect(master);
-  osc.start(t0); osc.stop(t0 + dur + 0.02);
-}
-
-export function sfx(name) {
-  if (!ctx) return;
-  if (name === 'count') tone(440, 0.16, 'square', 0.16);
-  if (name === 'go') { tone(880, 0.42, 'square', 0.2); tone(1320, 0.42, 'sine', 0.14, null, 0.02); }
-  if (name === 'pickup') { tone(880, 0.1, 'sine', 0.2); tone(1174, 0.12, 'sine', 0.2, null, 0.08); tone(1568, 0.18, 'sine', 0.2, null, 0.16); }
-  if (name === 'boost' || name === 'pad') tone(320, 0.5, 'sawtooth', 0.13, 980);
-  if (name === 'miniTurbo') tone(520, 0.34, 'sawtooth', 0.12, 1240);
-  if (name === 'spin') tone(720, 0.65, 'triangle', 0.22, 140);
-  if (name === 'bump') tone(120, 0.14, 'square', 0.18, 70);
-  if (name === 'shield') tone(660, 0.3, 'sine', 0.18, 990);
-  if (name === 'shieldPop') tone(990, 0.22, 'triangle', 0.2, 330);
-  if (name === 'seeker') tone(1046, 0.4, 'sine', 0.16, 1568);
-  if (name === 'glow') [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.34, 'triangle', 0.18, null, i * 0.09));
-  if (name === 'lap') { tone(784, 0.14, 'square', 0.14); tone(1046, 0.22, 'square', 0.14, null, 0.13); }
-  if (name === 'finish') [523, 659, 784, 1046, 784, 1046, 1318].forEach((f, i) => tone(f, 0.4, 'triangle', 0.2, null, i * 0.16));
-  if (name === 'wall') tone(90, 0.1, 'square', 0.1, 60);
-}
-
-// Engine pitch follows speed; a pentatonic festival loop plays under races.
-export function updateAudio(dt, speedRatio, racing) {
-  if (!ctx) return;
-  const target = racing && !muted ? 0.028 + speedRatio * 0.05 : 0;
-  engineGain.gain.setTargetAtTime(target, ctx.currentTime, 0.08);
-  engineOsc.frequency.setTargetAtTime(62 + speedRatio * 168, ctx.currentTime, 0.06);
-  if (racing && !muted) {
-    melodyTimer -= dt;
-    if (melodyTimer <= 0) {
-      melodyTimer = 0.34;
-      const scale = [523, 587, 659, 784, 880, 784, 659, 587, 523, 587, 659, 880, 784, 659, 587, 523];
-      tone(scale[melodyStep % scale.length], 0.3, 'triangle', 0.045);
-      if (melodyStep % 4 === 0) tone(262, 0.5, 'sine', 0.05);
-      melodyStep++;
+  function ensure() {
+    if (ctx) {
+      if (ctx.state === 'suspended') ctx.resume();
+      return true;
     }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    ctx = new AC();
+    master = ctx.createGain();
+    master.gain.value = muted ? 0 : 0.9;
+    master.connect(ctx.destination);
+    startEngine();
+    startMusic();
+    return true;
   }
+
+  function startEngine() {
+    engineOsc = ctx.createOscillator();
+    engineOsc.type = 'sawtooth';
+    engineOsc.frequency.value = 55;
+    const sub = ctx.createOscillator();
+    sub.type = 'square';
+    sub.frequency.value = 28;
+    engineFilter = ctx.createBiquadFilter();
+    engineFilter.type = 'lowpass';
+    engineFilter.frequency.value = 420;
+    engineGain = ctx.createGain();
+    engineGain.gain.value = 0;
+    engineOsc.connect(engineFilter);
+    sub.connect(engineFilter);
+    engineFilter.connect(engineGain);
+    engineGain.connect(master);
+    engineOsc.start();
+    sub.start();
+    engineOsc._sub = sub;
+  }
+
+  // Engine pitch and loudness follow the player kart every frame.
+  function updateEngine(speed, boosting, racing) {
+    if (!ctx || !engineOsc) return;
+    const t = ctx.currentTime;
+    const rev = 52 + Math.abs(speed) * 4.6 + (boosting ? 34 : 0);
+    engineOsc.frequency.setTargetAtTime(rev, t, 0.06);
+    engineOsc._sub.frequency.setTargetAtTime(rev / 2, t, 0.06);
+    engineFilter.frequency.setTargetAtTime(360 + Math.abs(speed) * 26, t, 0.08);
+    engineGain.gain.setTargetAtTime(racing ? 0.04 : 0.01, t, 0.12);
+  }
+
+  function tone(freq, dur, { type = 'sine', gain = 0.16, at = 0, slide = 0 } = {}) {
+    if (!ctx) return;
+    const t0 = ctx.currentTime + at;
+    const osc = ctx.createOscillator();
+    const g = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freq, t0);
+    if (slide) osc.frequency.exponentialRampToValueAtTime(Math.max(30, freq + slide), t0 + dur);
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(gain, t0 + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+    osc.connect(g);
+    g.connect(master);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.05);
+  }
+
+  function noise(dur, { gain = 0.14, at = 0, freq = 900, slideTo = 2400 } = {}) {
+    if (!ctx) return;
+    const t0 = ctx.currentTime + at;
+    const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+    const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(freq, t0);
+    filter.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(gain, t0);
+    g.gain.exponentialRampToValueAtTime(0.0008, t0 + dur);
+    src.connect(filter);
+    filter.connect(g);
+    g.connect(master);
+    src.start(t0);
+  }
+
+  // A lazy pentatonic festival loop: plucked melody over a soft bass pulse.
+  const MELODY = [523.25, 587.33, 659.25, 783.99, 659.25, 587.33,
+    523.25, 440, 523.25, 659.25, 783.99, 880, 783.99, 659.25, 587.33, 523.25];
+  const BASS = [130.81, 196, 164.81, 196];
+  function startMusic() {
+    const tick = () => {
+      if (!ctx) return;
+      const note = MELODY[step % MELODY.length];
+      tone(note, 0.34, { type: 'triangle', gain: 0.055 });
+      tone(note * 2, 0.16, { type: 'sine', gain: 0.018 });
+      if (step % 4 === 0) {
+        tone(BASS[(step / 4) % BASS.length], 0.9, { type: 'sine', gain: 0.075 });
+      }
+      if (step % 2 === 1) noise(0.05, { gain: 0.012, freq: 6000, slideTo: 8000 });
+      step++;
+      musicTimer = setTimeout(tick, 252);
+    };
+    tick();
+  }
+
+  // Sound effects, one per sim event type.
+  const sfx = {
+    countBeep(n) { tone(n === 0 ? 880 : 440, n === 0 ? 0.5 : 0.22,
+      { type: 'square', gain: 0.11 }); },
+    go() { tone(880, 0.55, { type: 'square', gain: 0.12 });
+      tone(1318.5, 0.55, { type: 'triangle', gain: 0.1, at: 0.02 }); },
+    pickup() { [659.25, 783.99, 1046.5].forEach((f, i) =>
+      tone(f, 0.16, { type: 'triangle', gain: 0.13, at: i * 0.06 })); },
+    boost() { noise(0.7, { gain: 0.16, freq: 500, slideTo: 3200 });
+      tone(392, 0.5, { type: 'sawtooth', gain: 0.05, slide: 520 }); },
+    pad() { noise(0.45, { gain: 0.12, freq: 800, slideTo: 3600 }); },
+    shield() { tone(523.25, 0.4, { type: 'sine', gain: 0.12 });
+      tone(784, 0.4, { type: 'sine', gain: 0.09, at: 0.07 }); },
+    shieldBlock() { tone(1174.7, 0.3, { type: 'triangle', gain: 0.14, slide: -500 }); },
+    slick() { tone(300, 0.28, { type: 'sine', gain: 0.1, slide: -170 }); },
+    seeker() { tone(1568, 0.5, { type: 'sine', gain: 0.08, slide: 700 });
+      tone(2093, 0.4, { type: 'sine', gain: 0.05, at: 0.1, slide: 500 }); },
+    glow() { [523.25, 659.25, 783.99, 1046.5].forEach((f, i) =>
+      tone(f, 0.5, { type: 'triangle', gain: 0.11, at: i * 0.09 })); },
+    spin() { tone(660, 0.65, { type: 'square', gain: 0.08, slide: -460 });
+      noise(0.4, { gain: 0.08, freq: 1400, slideTo: 300 }); },
+    bump() { tone(110, 0.16, { type: 'sine', gain: 0.18, slide: -45 });
+      noise(0.1, { gain: 0.07, freq: 320, slideTo: 160 }); },
+    miniTurbo(tier) { noise(0.5, { gain: 0.13, freq: 700, slideTo: tier === 2 ? 4200 : 3000 });
+      tone(tier === 2 ? 880 : 659.25, 0.34, { type: 'triangle', gain: 0.1, slide: 330 }); },
+    lap(final) {
+      const notes = final ? [783.99, 1046.5, 1318.5] : [659.25, 987.77];
+      notes.forEach((f, i) => tone(f, 0.3, { type: 'triangle', gain: 0.12, at: i * 0.11 }));
+    },
+    finish() {
+      [523.25, 659.25, 783.99, 1046.5, 783.99, 1046.5].forEach((f, i) =>
+        tone(f, 0.46, { type: 'triangle', gain: 0.14, at: i * 0.15 }));
+      noise(1.1, { gain: 0.05, freq: 5000, slideTo: 9000, at: 0.2 });
+    },
+    click() { tone(740, 0.09, { type: 'triangle', gain: 0.09 }); },
+  };
+
+  return {
+    ensure,
+    updateEngine,
+    sfx,
+    toggleMute() {
+      muted = !muted;
+      if (master) master.gain.value = muted ? 0 : 0.9;
+      return muted;
+    },
+    get muted() { return muted; },
+    get started() { return !!ctx; },
+  };
 }
